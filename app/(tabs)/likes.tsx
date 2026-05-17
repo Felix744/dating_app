@@ -6,6 +6,7 @@ import { SoftCard } from '../../components/SoftCard';
 import { Heart } from 'lucide-react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { formatLastSeen } from '../../lib/presence';
 
 const { width } = Dimensions.get('window');
 const columnWidth = (width - Spacing.lg * 2 - Spacing.md) / 2;
@@ -16,6 +17,7 @@ type LikeProfile = {
   birthday: string;
   avatar_url: string;
   location: string;
+  last_seen: string | null;
 };
 
 const getAge = (birthday: string): number => {
@@ -78,7 +80,7 @@ export default function LikesScreen() {
 
       const { data: profiles } = await supabase
         .from('profiles')
-        .select('id, full_name, birthday, avatar_url, location')
+        .select('id, full_name, birthday, avatar_url, location, last_seen')
         .in('id', unmatched);
 
       setLikers(profiles || []);
@@ -119,6 +121,7 @@ export default function LikesScreen() {
           columnWrapperStyle={styles.columnWrapper}
           renderItem={({ item }) => {
             const age = getAge(item.birthday);
+            const presence = formatLastSeen(item.last_seen);
             return (
               <TouchableOpacity
                 activeOpacity={0.9}
@@ -140,6 +143,10 @@ export default function LikesScreen() {
                     {item.location ? (
                       <Text style={styles.locationText} numberOfLines={1}>{item.location}</Text>
                     ) : null}
+                    <View style={styles.presenceRow}>
+                      <View style={[styles.presenceDot, presence.isOnline ? styles.presenceDotOnline : styles.presenceDotOffline]} />
+                      <Text style={styles.presenceText} numberOfLines={1}>{presence.label}</Text>
+                    </View>
                   </View>
                 </SoftCard>
               </TouchableOpacity>
@@ -188,4 +195,9 @@ const styles = StyleSheet.create({
   },
   nameText: { ...Typography.title, color: '#ffffff', fontSize: 16 },
   locationText: { ...Typography.label, color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 2 },
+  presenceRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },
+  presenceDot: { width: 6, height: 6, borderRadius: 3 },
+  presenceDotOnline: { backgroundColor: '#4ade80' },
+  presenceDotOffline: { backgroundColor: 'rgba(255,255,255,0.45)' },
+  presenceText: { ...Typography.label, color: 'rgba(255,255,255,0.8)', fontSize: 10 },
 });

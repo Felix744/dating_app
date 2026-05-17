@@ -7,12 +7,13 @@ import { Slot, useRouter, usePathname } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { Colors, Typography, Spacing } from '../../constants/theme';
 import {
-  LayoutDashboard, Users, LogOut, ShieldOff,
+  LayoutDashboard, Users, LogOut, ShieldOff, Megaphone,
 } from 'lucide-react-native';
 
 const NAV = [
-  { label: 'Dashboard', icon: LayoutDashboard, path: '/admin' },
-  { label: 'Users',     icon: Users,           path: '/admin/users' },
+  { label: 'Dashboard',  icon: LayoutDashboard, path: '/admin' },
+  { label: 'Users',      icon: Users,            path: '/admin/users' },
+  { label: 'Adverts',    icon: Megaphone,        path: '/admin/adverts' },
 ];
 
 export default function AdminLayout() {
@@ -165,8 +166,7 @@ const styles = StyleSheet.create({
   shell: {
     flex: 1,
     flexDirection: 'row',
-    // @ts-ignore web only
-    height: Platform.OS === 'web' ? '100vh' : '100%',
+    height: (Platform.OS === 'web' ? '100vh' : '100%') as any,
     backgroundColor: '#f4f5f7',
   },
 
@@ -175,10 +175,8 @@ const styles = StyleSheet.create({
     width: SIDEBAR_W,
     backgroundColor: SIDEBAR_BG,
     paddingVertical: Spacing.xl,
-    // @ts-ignore
-    height: Platform.OS === 'web' ? '100vh' : '100%',
-    // @ts-ignore
-    position: Platform.OS === 'web' ? 'sticky' : 'relative',
+    height: (Platform.OS === 'web' ? '100vh' : '100%') as any,
+    position: (Platform.OS === 'web' ? 'sticky' : 'relative') as any,
     top: 0,
   },
   brand: {
@@ -266,7 +264,6 @@ const styles = StyleSheet.create({
   /* Main */
   main: {
     flex: 1,
-    // @ts-ignore
-    overflowY: Platform.OS === 'web' ? 'auto' : undefined,
+    overflowY: (Platform.OS === 'web' ? 'auto' : undefined) as any,
   },
 });

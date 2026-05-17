@@ -2,12 +2,15 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
   View, Text, StyleSheet, Image, FlatList, TextInput,
   TouchableOpacity, KeyboardAvoidingView, Platform, ActivityIndicator,
+  Modal, Pressable, Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Colors, Typography, Spacing, Rounding } from '../../constants/theme';
-import { ChevronLeft, Send, Phone, Video } from 'lucide-react-native';
+import { ChevronLeft, Send, Phone, Video, MoreVertical, UserX, Flag } from 'lucide-react-native';
 import { supabase } from '../../lib/supabase';
+import { formatLastSeen } from '../../lib/presence';
+import { sendMessageNotification } from '../../lib/notifications';
 
 type Message = {
   id: string;
@@ -21,6 +24,8 @@ type OtherUser = {
   id: string;
   full_name: string;
   avatar_url: string;
+  last_seen: string | null;
+  push_token: string | null;
 };
 
 export default function ChatScreen() {
@@ -35,6 +40,9 @@ export default function ChatScreen() {
   const [myId, setMyId] = useState<string | null>(null);
   const [otherUser, setOtherUser] = useState<OtherUser | null>(null);
   const [isOtherTyping, setIsOtherTyping] = useState(false);
+  const [otherUserId, setOtherUserId] = useState<string | null>(null);
+  const [showOptions, setShowOptions] = useState(false);
+  const [actionLoading, setActionLoading] = useState(false);
 
   const typingChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -61,9 +69,10 @@ export default function ChatScreen() {
 
       if (match) {
         otherUserId = match.user1_id === user.id ? match.user2_id : match.user1_id;
+        setOtherUserId(otherUserId);
         const { data: profile } = await supabase
           .from('profiles')
-          .select('id, full_name, avatar_url')
+          .select('id, full_name, avatar_url, last_seen, push_token')
           .eq('id', otherUserId)
           .single();
         if (profile) setOtherUser(profile);
@@ -119,6 +128,19 @@ export default function ChatScreen() {
         })
         .subscribe();
 
+      // Live last_seen updates for the other user's presence indicator
+      supabase
+        .channel(`presence-profile-${otherUserId}`)
+        .on('postgres_changes', {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${otherUserId}`,
+        }, (payload) => {
+          setOtherUser(prev => prev ? { ...prev, last_seen: payload.new.last_seen } : prev);
+        })
+        .subscribe();
+
       // Broadcast channel for typing indicators
       typingChannel = supabase.channel(`typing-${matchId}`);
       typingChannel
@@ -166,9 +188,83 @@ export default function ChatScreen() {
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     try {
       await supabase.from('messages').insert({ match_id: matchId, sender_id: myId, content });
+
+      // Notify the recipient if they have a push token
+      if (otherUser?.push_token && matchId) {
+        const { data: me } = await supabase
+          .from('profiles')
+          .select('full_name')
+          .eq('id', myId)
+          .maybeSingle();
+        sendMessageNotification(
+          otherUser.push_token,
+          me?.full_name ?? 'Vibrant',
+          content,
+          matchId,
+        );
+      }
     } finally {
       setSending(false);
     }
+  };
+
+  const handleUnmatch = () => {
+    const firstName = otherUser?.full_name?.split(' ')[0] || 'this person';
+    setShowOptions(false);
+    Alert.alert(
+      `Unmatch ${firstName}?`,
+      'Your conversation will be deleted and you won\'t see each other in discovery.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Unmatch',
+          style: 'destructive',
+          onPress: async () => {
+            setActionLoading(true);
+            try {
+              await supabase.from('messages').delete().eq('match_id', matchId);
+              await supabase.from('matches').delete().eq('id', matchId);
+              router.replace('/(tabs)/messages');
+            } catch {
+              Alert.alert('Error', 'Could not unmatch. Please try again.');
+            } finally {
+              setActionLoading(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleBlockFromChat = () => {
+    const firstName = otherUser?.full_name?.split(' ')[0] || 'this person';
+    setShowOptions(false);
+    Alert.alert(
+      `Block & Report ${firstName}?`,
+      'They will be blocked and reported. Your conversation will be removed.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Block & Report',
+          style: 'destructive',
+          onPress: async () => {
+            if (!myId || !otherUserId) return;
+            setActionLoading(true);
+            try {
+              await supabase.from('reports').insert({ reporter_id: myId, reported_id: otherUserId, reason: 'Reported from chat' });
+              await supabase.from('blocks').upsert({ blocker_id: myId, blocked_id: otherUserId });
+              await supabase.from('messages').delete().eq('match_id', matchId);
+              await supabase.from('matches').delete().eq('id', matchId);
+              router.replace('/(tabs)/messages');
+            } catch {
+              Alert.alert('Error', 'Could not block user. Please try again.');
+            } finally {
+              setActionLoading(false);
+            }
+          },
+        },
+      ]
+    );
   };
 
   const formatTime = (dateStr: string) =>
@@ -212,14 +308,29 @@ export default function ChatScreen() {
           )}
           <View>
             <Text style={styles.userName}>{otherUser?.full_name || '...'}</Text>
-            <Text style={[styles.userStatus, isOtherTyping && styles.typingStatus]}>
-              {isOtherTyping ? 'typing...' : 'Active now'}
-            </Text>
+            {isOtherTyping ? (
+              <Text style={[styles.userStatus, styles.typingStatus]}>typing...</Text>
+            ) : (
+              <View style={styles.presenceRow}>
+                {(() => {
+                  const p = formatLastSeen(otherUser?.last_seen);
+                  return (
+                    <>
+                      <View style={[styles.presenceDot, p.isOnline && styles.presenceDotOnline]} />
+                      <Text style={styles.userStatus}>{p.label}</Text>
+                    </>
+                  );
+                })()}
+              </View>
+            )}
           </View>
         </View>
         <View style={styles.headerActions}>
           <TouchableOpacity style={styles.actionIcon}><Phone size={20} color={Colors.onSurface} /></TouchableOpacity>
           <TouchableOpacity style={styles.actionIcon}><Video size={20} color={Colors.onSurface} /></TouchableOpacity>
+          <TouchableOpacity style={styles.actionIcon} onPress={() => setShowOptions(true)}>
+            <MoreVertical size={20} color={Colors.onSurface} />
+          </TouchableOpacity>
         </View>
       </View>
 
@@ -278,6 +389,43 @@ export default function ChatScreen() {
           </View>
         </View>
       </KeyboardAvoidingView>
+
+      {/* Options bottom sheet */}
+      <Modal visible={showOptions} transparent animationType="slide" onRequestClose={() => setShowOptions(false)}>
+        <Pressable style={chatStyles.backdrop} onPress={() => setShowOptions(false)}>
+          <Pressable style={chatStyles.sheet} onPress={() => {}}>
+            <View style={chatStyles.handle} />
+            <Text style={chatStyles.sheetTitle}>{otherUser?.full_name?.split(' ')[0] || 'Options'}</Text>
+
+            <TouchableOpacity style={chatStyles.option} onPress={handleUnmatch} disabled={actionLoading}>
+              <View style={[chatStyles.iconWrap, { backgroundColor: '#FF6B6B18' }]}>
+                <UserX size={20} color="#FF6B6B" />
+              </View>
+              <View style={chatStyles.optionText}>
+                <Text style={[chatStyles.optionTitle, { color: '#FF6B6B' }]}>Unmatch</Text>
+                <Text style={chatStyles.optionSub}>Remove this match and conversation</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={chatStyles.option} onPress={handleBlockFromChat} disabled={actionLoading}>
+              <View style={[chatStyles.iconWrap, { backgroundColor: '#94a3b818' }]}>
+                <Flag size={20} color="#64748b" />
+              </View>
+              <View style={chatStyles.optionText}>
+                <Text style={chatStyles.optionTitle}>Block &amp; Report</Text>
+                <Text style={chatStyles.optionSub}>Block this person and submit a report</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[chatStyles.option, { borderTopWidth: 1, borderTopColor: 'rgba(0,0,0,0.05)', marginTop: 8, justifyContent: 'center' }]}
+              onPress={() => setShowOptions(false)}
+            >
+              <Text style={chatStyles.cancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -297,8 +445,11 @@ const styles = StyleSheet.create({
   userInfo: { flex: 1, flexDirection: 'row', alignItems: 'center', marginLeft: Spacing.xs },
   avatar: { width: 40, height: 40, borderRadius: 20, marginRight: Spacing.sm },
   userName: { ...Typography.title, fontSize: 16, color: Colors.onSurface },
-  userStatus: { ...Typography.label, fontSize: 12, color: Colors.tertiary },
+  userStatus: { ...Typography.label, fontSize: 12, color: Colors.onSurfaceVariant },
   typingStatus: { color: Colors.primary, fontStyle: 'italic' },
+  presenceRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  presenceDot: { width: 7, height: 7, borderRadius: 3.5, backgroundColor: 'rgba(0,0,0,0.15)' },
+  presenceDotOnline: { backgroundColor: '#4ade80' },
   headerActions: { flexDirection: 'row', gap: Spacing.sm },
   actionIcon: { padding: Spacing.sm },
   messagesContent: { padding: Spacing.lg, paddingBottom: Spacing.xl },
@@ -369,4 +520,30 @@ const styles = StyleSheet.create({
     marginLeft: Spacing.sm,
   },
   sendBtnDisabled: { opacity: 0.4 },
+});
+
+const chatStyles = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
+  sheet: {
+    backgroundColor: '#ffffff',
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingBottom: 36,
+    paddingTop: 12,
+  },
+  handle: {
+    width: 40,
+    height: 4,
+    backgroundColor: 'rgba(0,0,0,0.12)',
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 20,
+  },
+  sheetTitle: { ...Typography.headline, fontSize: 18, color: Colors.onSurface, paddingHorizontal: Spacing.xl, marginBottom: Spacing.md },
+  option: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: Spacing.xl, paddingVertical: 14, gap: Spacing.md },
+  iconWrap: { width: 44, height: 44, borderRadius: 22, justifyContent: 'center', alignItems: 'center' },
+  optionText: { flex: 1 },
+  optionTitle: { ...Typography.body, fontWeight: '600', color: Colors.onSurface, fontSize: 15 },
+  optionSub: { ...Typography.label, color: Colors.onSurfaceVariant, fontSize: 12, marginTop: 2 },
+  cancelText: { ...Typography.body, color: Colors.onSurfaceVariant, fontWeight: '600', fontSize: 15, textAlign: 'center', flex: 1 },
 });

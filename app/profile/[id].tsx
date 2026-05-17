@@ -1,14 +1,27 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, Image, TouchableOpacity, Dimensions, StatusBar, ActivityIndicator } from 'react-native';
+import {
+  View, Text, StyleSheet, Image, TouchableOpacity, Dimensions,
+  StatusBar, ActivityIndicator, Modal, Pressable, Alert, ScrollView,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Colors, Typography, Spacing } from '../../constants/theme';
-import { X, Star, Heart, CheckCircle2 } from 'lucide-react-native';
+import { X, Star, Heart, CheckCircle2, MoreVertical, Flag, Ban } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { supabase } from '../../lib/supabase';
+import { formatLastSeen } from '../../lib/presence';
 
-const { width, height } = Dimensions.get('window');
+const { height } = Dimensions.get('window');
+
+const REPORT_REASONS = [
+  'Inappropriate photos',
+  'Harassment or hate speech',
+  'Fake profile or spam',
+  'Underage user',
+  'Scam or fraud',
+  'Other',
+];
 
 type Profile = {
   id: string;
@@ -17,6 +30,7 @@ type Profile = {
   avatar_url: string;
   interests: string[];
   location: string;
+  last_seen: string | null;
 };
 
 const getAge = (birthday: string): number => {
@@ -36,6 +50,10 @@ export default function ProfileDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [userId, setUserId] = useState<string | null>(null);
 
+  const [showActions, setShowActions] = useState(false);
+  const [showReportSheet, setShowReportSheet] = useState(false);
+  const [actionLoading, setActionLoading] = useState(false);
+
   useEffect(() => {
     loadProfile();
   }, [id]);
@@ -44,10 +62,9 @@ export default function ProfileDetailScreen() {
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) setUserId(user.id);
-
       const { data } = await supabase
         .from('profiles')
-        .select('id, full_name, birthday, avatar_url, interests, location')
+        .select('id, full_name, birthday, avatar_url, interests, location, last_seen')
         .eq('id', id)
         .single();
       if (data) setProfile(data);
@@ -60,33 +77,77 @@ export default function ProfileDetailScreen() {
     if (!profile || !userId) { router.back(); return; }
     try {
       await supabase.from('likes').insert({ liker_id: userId, liked_id: profile.id });
-
       const { data: mutual } = await supabase
         .from('likes')
         .select('id')
         .eq('liker_id', profile.id)
         .eq('liked_id', userId)
         .maybeSingle();
-
       if (mutual) {
         const { data: match } = await supabase
           .from('matches')
           .insert({ user1_id: userId, user2_id: profile.id })
           .select()
           .single();
-
         router.replace({
           pathname: '/match',
-          params: {
-            matchId: match?.id ?? '',
-            matchedName: profile.full_name,
-            matchedAvatar: profile.avatar_url,
-          },
+          params: { matchId: match?.id ?? '', matchedName: profile.full_name, matchedAvatar: profile.avatar_url },
         });
         return;
       }
     } catch {}
     router.back();
+  };
+
+  const handleBlock = async () => {
+    if (!profile || !userId) return;
+    setShowActions(false);
+    Alert.alert(
+      `Block ${profile.full_name?.split(' ')[0]}?`,
+      'They will no longer appear in your discovery and you won\'t appear in theirs.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Block',
+          style: 'destructive',
+          onPress: async () => {
+            setActionLoading(true);
+            try {
+              await supabase.from('blocks').upsert({ blocker_id: userId, blocked_id: profile.id });
+              await supabase.from('likes').delete()
+                .or(`and(liker_id.eq.${userId},liked_id.eq.${profile.id}),and(liker_id.eq.${profile.id},liked_id.eq.${userId})`);
+              await supabase.from('matches').delete()
+                .or(`and(user1_id.eq.${userId},user2_id.eq.${profile.id}),and(user1_id.eq.${profile.id},user2_id.eq.${userId})`);
+              router.back();
+            } catch {
+              Alert.alert('Error', 'Could not block user. Please try again.');
+            } finally {
+              setActionLoading(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleReport = async (reason: string) => {
+    if (!profile || !userId) return;
+    setActionLoading(true);
+    try {
+      await supabase.from('reports').insert({ reporter_id: userId, reported_id: profile.id, reason });
+      await supabase.from('blocks').upsert({ blocker_id: userId, blocked_id: profile.id });
+      await supabase.from('likes').delete()
+        .or(`and(liker_id.eq.${userId},liked_id.eq.${profile.id}),and(liker_id.eq.${profile.id},liked_id.eq.${userId})`);
+      await supabase.from('matches').delete()
+        .or(`and(user1_id.eq.${userId},user2_id.eq.${profile.id}),and(user1_id.eq.${profile.id},user2_id.eq.${userId})`);
+      setShowReportSheet(false);
+      Alert.alert('Report Submitted', 'Thanks for keeping Vibrant safe. We\'ll review this shortly.');
+      router.back();
+    } catch {
+      Alert.alert('Error', 'Could not submit report. Please try again.');
+    } finally {
+      setActionLoading(false);
+    }
   };
 
   if (loading) {
@@ -98,6 +159,8 @@ export default function ProfileDetailScreen() {
   }
 
   const age = profile?.birthday ? getAge(profile.birthday) : null;
+  const firstName = profile?.full_name?.split(' ')[0] || 'this person';
+  const presence = formatLastSeen(profile?.last_seen);
 
   return (
     <View style={styles.container}>
@@ -123,13 +186,16 @@ export default function ProfileDetailScreen() {
           </View>
 
           <View style={styles.topActions}>
-            <TouchableOpacity style={styles.closeIconBtn} onPress={() => router.back()}>
+            <TouchableOpacity style={styles.iconBtn} onPress={() => router.back()}>
               <X size={20} color="#ffffff" />
             </TouchableOpacity>
             <View style={styles.activeBadge}>
-              <View style={styles.greenDot} />
-              <Text style={styles.activeText}>Recently Active</Text>
+              <View style={[styles.greenDot, !presence.isOnline && styles.greyDot]} />
+              <Text style={styles.activeText}>{presence.label}</Text>
             </View>
+            <TouchableOpacity style={styles.iconBtn} onPress={() => setShowActions(true)}>
+              <MoreVertical size={20} color="#ffffff" />
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -159,17 +225,87 @@ export default function ProfileDetailScreen() {
               </Text>
               <CheckCircle2 size={20} color="#3897f0" fill="#ffffff" />
             </View>
-
             <Text style={styles.bioText} numberOfLines={2}>
               {profile?.interests?.join(' • ') || profile?.location || ''}
             </Text>
-
             {profile?.location ? (
               <Text style={styles.locationText}>{profile.location}</Text>
             ) : null}
           </Animated.View>
         </View>
       </SafeAreaView>
+
+      {/* Actions bottom sheet */}
+      <Modal visible={showActions} transparent animationType="slide" onRequestClose={() => setShowActions(false)}>
+        <Pressable style={styles.modalBackdrop} onPress={() => setShowActions(false)}>
+          <Pressable style={styles.sheet} onPress={() => {}}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.sheetTitle}>{firstName}</Text>
+
+            <TouchableOpacity
+              style={styles.sheetOption}
+              onPress={() => { setShowActions(false); setTimeout(() => setShowReportSheet(true), 300); }}
+            >
+              <View style={[styles.sheetIconWrap, { backgroundColor: '#FF6B6B20' }]}>
+                <Flag size={20} color="#FF6B6B" />
+              </View>
+              <View style={styles.sheetOptionText}>
+                <Text style={styles.sheetOptionTitle}>Report {firstName}</Text>
+                <Text style={styles.sheetOptionSub}>Something feels wrong about this profile</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.sheetOption} onPress={handleBlock}>
+              <View style={[styles.sheetIconWrap, { backgroundColor: '#94a3b820' }]}>
+                <Ban size={20} color="#64748b" />
+              </View>
+              <View style={styles.sheetOptionText}>
+                <Text style={styles.sheetOptionTitle}>Block {firstName}</Text>
+                <Text style={styles.sheetOptionSub}>They won't appear in your discovery</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={[styles.sheetOption, styles.cancelOption]} onPress={() => setShowActions(false)}>
+              <Text style={styles.cancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* Report reason sheet */}
+      <Modal visible={showReportSheet} transparent animationType="slide" onRequestClose={() => setShowReportSheet(false)}>
+        <Pressable style={styles.modalBackdrop} onPress={() => setShowReportSheet(false)}>
+          <Pressable style={[styles.sheet, styles.reportSheet]} onPress={() => {}}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.sheetTitle}>Report {firstName}</Text>
+            <Text style={styles.sheetSubtitle}>Why are you reporting this profile?</Text>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {REPORT_REASONS.map((reason) => (
+                <TouchableOpacity
+                  key={reason}
+                  style={styles.reasonOption}
+                  onPress={() => handleReport(reason)}
+                  disabled={actionLoading}
+                >
+                  <Text style={styles.reasonText}>{reason}</Text>
+                  {actionLoading ? (
+                    <ActivityIndicator size="small" color={Colors.primary} />
+                  ) : (
+                    <View style={styles.reasonArrow}>
+                      <Text style={{ color: Colors.onSurfaceVariant, fontSize: 18 }}>›</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            <TouchableOpacity style={[styles.sheetOption, styles.cancelOption]} onPress={() => setShowReportSheet(false)}>
+              <Text style={styles.cancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -184,7 +320,7 @@ const styles = StyleSheet.create({
   activeDash: { backgroundColor: '#ffffff' },
   inactiveDash: { backgroundColor: 'rgba(255,255,255,0.3)' },
   topActions: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  closeIconBtn: {
+  iconBtn: {
     width: 36,
     height: 36,
     borderRadius: 18,
@@ -202,6 +338,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   greenDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#4ade80' },
+  greyDot: { backgroundColor: 'rgba(255,255,255,0.5)' },
   activeText: { color: '#ffffff', fontSize: 12, fontWeight: '600' },
   sidebar: {
     position: 'absolute',
@@ -246,9 +383,65 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     paddingHorizontal: 20,
   },
-  locationText: {
-    ...Typography.label,
-    color: 'rgba(255,255,255,0.7)',
-    fontSize: 13,
+  locationText: { ...Typography.label, color: 'rgba(255,255,255,0.7)', fontSize: 13 },
+
+  // Bottom sheets
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'flex-end',
   },
+  sheet: {
+    backgroundColor: '#ffffff',
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingBottom: 36,
+    paddingTop: 12,
+  },
+  reportSheet: { maxHeight: height * 0.7 },
+  sheetHandle: {
+    width: 40,
+    height: 4,
+    backgroundColor: 'rgba(0,0,0,0.12)',
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 20,
+  },
+  sheetTitle: { ...Typography.headline, fontSize: 18, color: Colors.onSurface, paddingHorizontal: Spacing.xl, marginBottom: 4 },
+  sheetSubtitle: { ...Typography.body, fontSize: 13, color: Colors.onSurfaceVariant, paddingHorizontal: Spacing.xl, marginBottom: Spacing.md },
+  sheetOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.xl,
+    paddingVertical: 14,
+    gap: Spacing.md,
+  },
+  sheetIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  sheetOptionText: { flex: 1 },
+  sheetOptionTitle: { ...Typography.body, fontWeight: '600', color: Colors.onSurface, fontSize: 15 },
+  sheetOptionSub: { ...Typography.label, color: Colors.onSurfaceVariant, fontSize: 12, marginTop: 2 },
+  cancelOption: {
+    justifyContent: 'center',
+    marginTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(0,0,0,0.05)',
+  },
+  cancelText: { ...Typography.body, color: Colors.onSurfaceVariant, fontWeight: '600', fontSize: 15, textAlign: 'center' },
+  reasonOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: Spacing.xl,
+    paddingVertical: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(0,0,0,0.05)',
+  },
+  reasonText: { ...Typography.body, fontSize: 15, color: Colors.onSurface },
+  reasonArrow: { width: 24, alignItems: 'center' },
 });

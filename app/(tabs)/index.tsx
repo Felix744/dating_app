@@ -2,21 +2,34 @@ import React, { useState, useCallback, useRef } from 'react';
 import {
   View, Text, StyleSheet, Image, TouchableOpacity,
   Dimensions, StatusBar, ActivityIndicator, Platform,
-  TextInput, FlatList, Keyboard,
+  TextInput, FlatList, Keyboard, Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors, Typography, Spacing } from '../../constants/theme';
 import { SoftCard } from '../../components/SoftCard';
-import { Search, SlidersHorizontal, Heart, CheckCircle2, X, Star, MapPin, ArrowLeft } from 'lucide-react-native';
+import { Search, SlidersHorizontal, Heart, CheckCircle2, X, Star, MapPin, ArrowLeft, ExternalLink } from 'lucide-react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import Animated, { FadeInDown, FadeOutDown, FadeIn, FadeOut } from 'react-native-reanimated';
 import { LinearGradient } from 'expo-linear-gradient';
 import { supabase } from '../../lib/supabase';
+import { sendMatchNotification } from '../../lib/notifications';
+import { rankProfiles, computeEloGain, type RankingContext } from '../../lib/ranking';
 import MapView, { Marker, PROVIDER_GOOGLE } from 'react-native-maps';
 import { GHANA_MAP_REGION } from '../../constants/ghanaLocations';
 import type { FilterPreferences } from '../filters';
 
 const { height } = Dimensions.get('window');
+
+const AD_EVERY_N_SWIPES = 5;
+
+type Advert = {
+  id: string;
+  title: string;
+  description: string | null;
+  image_url: string | null;
+  link_url: string;
+  company: string;
+};
 
 type Profile = {
   id: string;
@@ -29,6 +42,8 @@ type Profile = {
   longitude: number | null;
   region: string | null;
   gender: string | null;
+  last_seen: string | null;
+  elo_score: number | null;
 };
 
 const getAge = (birthday: string): number => {
@@ -47,9 +62,20 @@ export default function DiscoveryScreen() {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [userId, setUserId] = useState<string | null>(null);
+  const [myName, setMyName] = useState('');
   const [myRegion, setMyRegion] = useState<string | null>(null);
+  const [myLat, setMyLat] = useState<number | null>(null);
+  const [myLon, setMyLon] = useState<number | null>(null);
+  const [myInterests, setMyInterests] = useState<string[]>([]);
+  const [myElo, setMyElo] = useState(1200);
   const [selectedProfile, setSelectedProfile] = useState<Profile | null>(null);
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
+
+  // Ads
+  const [ads, setAds] = useState<Advert[]>([]);
+  const [showingAd, setShowingAd] = useState(false);
+  const [currentAdIdx, setCurrentAdIdx] = useState(0);
+  const [swipesSinceAd, setSwipesSinceAd] = useState(0);
 
   // Search
   const [searchActive, setSearchActive] = useState(false);
@@ -82,29 +108,50 @@ export default function DiscoveryScreen() {
       if (!user) return;
       setUserId(user.id);
 
-      // Load current user's region + preferences
+      // Load current user's region, name, coordinates, interests + preferences
       const { data: myProfile } = await supabase
         .from('profiles')
-        .select('region, preferences')
+        .select('region, preferences, full_name, latitude, longitude, interests, elo_score')
         .eq('id', user.id)
         .single();
+
+      if (myProfile?.full_name) setMyName(myProfile.full_name);
 
       const prefs: FilterPreferences = { ageMin: 18, ageMax: 50, interestedIn: 'Everyone', interests: [], region: null, ...(myProfile?.preferences || {}) };
       const activeRegion = prefs.region ?? myProfile?.region ?? null;
       setMyRegion(myProfile?.region ?? null);
 
-      // Load already-liked IDs
-      const { data: likedData } = await supabase
-        .from('likes')
-        .select('liked_id')
-        .eq('liker_id', user.id);
-      const likedSet = new Set<string>(likedData?.map(l => l.liked_id) ?? []);
+      // Store my ranking context in state (used later by performLike for Elo)
+      // and as local vars (state is async; local vars are usable immediately below)
+      const latLocal       = (myProfile?.latitude  as number | null) ?? null;
+      const lonLocal       = (myProfile?.longitude as number | null) ?? null;
+      const interestsLocal = (myProfile?.interests as string[] | null) ?? [];
+      const eloLocal       = (myProfile?.elo_score as number | null) ?? 1200;
+      setMyLat(latLocal);
+      setMyLon(lonLocal);
+      setMyInterests(interestsLocal);
+      setMyElo(eloLocal);
+
+      // Load already-liked IDs and blocked IDs in parallel
+      const [likedData, blockedData, blockedByData] = await Promise.all([
+        supabase.from('likes').select('liked_id').eq('liker_id', user.id),
+        supabase.from('blocks').select('blocked_id').eq('blocker_id', user.id),
+        supabase.from('blocks').select('blocker_id').eq('blocked_id', user.id),
+      ]);
+
+      const likedSet = new Set<string>(likedData.data?.map(l => l.liked_id) ?? []);
       setLikedIds(likedSet);
+
+      const excludeIds = new Set<string>([
+        ...likedSet,
+        ...(blockedData.data?.map(b => b.blocked_id) ?? []),
+        ...(blockedByData.data?.map(b => b.blocker_id) ?? []),
+      ]);
 
       // Build filtered query
       let query = supabase
         .from('profiles')
-        .select('id, full_name, birthday, avatar_url, interests, location, latitude, longitude, region, gender')
+        .select('id, full_name, birthday, avatar_url, interests, location, latitude, longitude, region, gender, last_seen, elo_score')
         .neq('id', user.id);
 
       // Region filter — only show profiles in the same region
@@ -127,14 +174,33 @@ export default function DiscoveryScreen() {
         if (targetGender) query = query.eq('gender', targetGender);
       }
 
-      // Exclude already-liked profiles
-      if (likedSet.size > 0) {
-        query = query.not('id', 'in', `(${[...likedSet].join(',')})`);
+      // Exclude liked + blocked profiles
+      if (excludeIds.size > 0) {
+        query = query.not('id', 'in', `(${[...excludeIds].join(',')})`);
       }
 
-      const { data } = await query;
-      setProfiles(data ?? []);
+      const [profilesRes, adsRes] = await Promise.all([
+        query,
+        supabase
+          .from('adverts')
+          .select('id, title, description, image_url, link_url, company')
+          .eq('status', 'active')
+          .eq('payment_status', 'confirmed')
+          .gt('expires_at', new Date().toISOString()),
+      ]);
+
+      const rankCtx: RankingContext = {
+        myInterests: interestsLocal,
+        myLat:       latLocal,
+        myLon:       lonLocal,
+        myElo:       eloLocal,
+      };
+      setProfiles(rankProfiles(profilesRes.data ?? [], rankCtx));
+      setAds(adsRes.data ?? []);
       setCurrentIndex(0);
+      setSwipesSinceAd(0);
+      setShowingAd(false);
+      setCurrentAdIdx(0);
     } catch {
       setProfiles([]);
     } finally {
@@ -172,7 +238,7 @@ export default function DiscoveryScreen() {
       try {
         let query = supabase
           .from('profiles')
-          .select('id, full_name, birthday, avatar_url, location, latitude, longitude, region, gender, interests')
+          .select('id, full_name, birthday, avatar_url, location, latitude, longitude, region, gender, interests, last_seen, elo_score')
           .neq('id', userId)
           .ilike('full_name', `%${text.trim()}%`)
           .limit(25);
@@ -205,6 +271,16 @@ export default function DiscoveryScreen() {
       // Ignore duplicate-like errors (unique constraint violation)
       if (error && !error.message.includes('duplicate')) throw error;
 
+      // Update Elo for the liked profile (fire-and-forget — non-blocking)
+      const gain = computeEloGain(myElo, profile.elo_score ?? 1200);
+      if (gain > 0) {
+        supabase
+          .from('profiles')
+          .update({ elo_score: (profile.elo_score ?? 1200) + gain })
+          .eq('id', profile.id)
+          .then(() => {});
+      }
+
       const { data: mutual } = await supabase
         .from('likes')
         .select('id')
@@ -218,6 +294,17 @@ export default function DiscoveryScreen() {
           .insert({ user1_id: userId, user2_id: profile.id })
           .select()
           .single();
+
+        // Notify the matched user
+        const { data: matchedProfile } = await supabase
+          .from('profiles')
+          .select('push_token')
+          .eq('id', profile.id)
+          .maybeSingle();
+
+        if (matchedProfile?.push_token && match?.id) {
+          sendMatchNotification(matchedProfile.push_token, myName || 'Someone', match.id);
+        }
 
         router.push({
           pathname: '/match',
@@ -234,17 +321,33 @@ export default function DiscoveryScreen() {
 
   // Feed-specific: don't remove from profiles array (just advance index)
   const feedProfile = profiles.filter(p => !likedIds.has(p.id))[currentIndex] ?? null;
-  const nextFeedProfile = () => setCurrentIndex(i => i + 1);
+
+  const advanceSwipe = () => {
+    const next = swipesSinceAd + 1;
+    if (ads.length > 0 && next >= AD_EVERY_N_SWIPES) {
+      setShowingAd(true);
+      setSwipesSinceAd(0);
+    } else {
+      setSwipesSinceAd(next);
+      setCurrentIndex(i => i + 1);
+    }
+  };
+
+  const advanceFromAd = () => {
+    setShowingAd(false);
+    setCurrentAdIdx(i => (i + 1) % Math.max(1, ads.length));
+    setCurrentIndex(i => i + 1);
+  };
 
   const handleFeedLike = async () => {
     if (!feedProfile) return;
-    nextFeedProfile();
+    advanceSwipe();
     await performLike(feedProfile);
   };
 
   const handleFeedSkip = () => {
     if (!feedProfile) return;
-    nextFeedProfile();
+    advanceSwipe();
   };
 
   // Map: only profiles with coordinates that haven't been liked/skipped
@@ -359,10 +462,53 @@ export default function DiscoveryScreen() {
     );
   };
 
+  // ─── Ad card ──────────────────────────────────────────────────────────────
+  const renderAdCard = (ad: Advert) => (
+    <View style={styles.feedContainer}>
+      {ad.image_url
+        ? <Image source={{ uri: ad.image_url }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
+        : <View style={[StyleSheet.absoluteFillObject, { backgroundColor: '#1a0f2e' }]} />}
+      <LinearGradient
+        colors={['rgba(0,0,0,0.15)', 'rgba(0,0,0,0.35)', 'rgba(0,0,0,0.9)']}
+        style={styles.feedGradient}
+      />
+      <SafeAreaView style={styles.feedOverlay}>
+        <View style={styles.feedTop}>
+          <View style={styles.sponsoredBadge}>
+            <Text style={styles.sponsoredText}>SPONSORED</Text>
+          </View>
+        </View>
+        <View style={styles.feedBottom}>
+          <Text style={styles.adCompanyText}>{ad.company}</Text>
+          <Text style={styles.adTitleText}>{ad.title}</Text>
+          {ad.description ? (
+            <Text style={styles.adDescText}>{ad.description}</Text>
+          ) : null}
+          <View style={styles.adButtonRow}>
+            <TouchableOpacity
+              style={styles.adVisitBtn}
+              onPress={() => Linking.openURL(ad.link_url).catch(() => {})}
+            >
+              <Text style={styles.adVisitText}>Visit Website</Text>
+              <ExternalLink size={15} color="#ffffff" />
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.adSkipBtn} onPress={advanceFromAd}>
+              <Text style={styles.adSkipText}>Skip</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </SafeAreaView>
+    </View>
+  );
+
   // ─── Feed view ────────────────────────────────────────────────────────────
   const renderFeedView = () => {
     if (loading) {
       return <View style={[styles.feedContainer, styles.centered]}><ActivityIndicator size="large" color="#fff" /></View>;
+    }
+
+    if (showingAd && ads.length > 0) {
+      return renderAdCard(ads[currentAdIdx % ads.length]);
     }
 
     if (!feedProfile) {
@@ -765,4 +911,33 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)', backgroundColor: 'rgba(255,255,255,0.1)',
   },
   feedViewProfileText: { ...Typography.label, color: '#ffffff', fontSize: 14, fontWeight: '700' },
+
+  // Ad card
+  sponsoredBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(255,255,255,0.2)',
+    borderRadius: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.35)',
+  },
+  sponsoredText: { color: '#ffffff', fontSize: 11, fontWeight: '700', letterSpacing: 1.2 },
+  adCompanyText: { ...Typography.label, color: 'rgba(255,255,255,0.75)', fontSize: 13, letterSpacing: 0.5, marginBottom: 4 },
+  adTitleText: { ...Typography.headline, color: '#ffffff', fontSize: 28, lineHeight: 34 },
+  adDescText: { ...Typography.body, color: 'rgba(255,255,255,0.85)', fontSize: 14, lineHeight: 20, marginTop: 4 },
+  adButtonRow: { flexDirection: 'row', gap: 12, marginTop: 20, alignItems: 'center' },
+  adVisitBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center',
+    justifyContent: 'center', gap: 8,
+    backgroundColor: Colors.primary,
+    paddingVertical: 15, borderRadius: 50,
+  },
+  adVisitText: { ...Typography.body, color: '#ffffff', fontWeight: '700', fontSize: 16 },
+  adSkipBtn: {
+    paddingHorizontal: 20, paddingVertical: 15, borderRadius: 50,
+    borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.4)',
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  adSkipText: { ...Typography.body, color: '#ffffff', fontWeight: '600', fontSize: 15 },
 });

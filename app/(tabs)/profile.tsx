@@ -3,7 +3,7 @@ import { View, Text, StyleSheet, Image, ScrollView, TouchableOpacity, ActivityIn
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors, Typography, Spacing, Rounding } from '../../constants/theme';
 import { SoftCard } from '../../components/SoftCard';
-import { Settings, Edit3, Shield, CreditCard, HelpCircle, LogOut, ChevronRight, Crown } from 'lucide-react-native';
+import { Settings, Edit3, Shield, CreditCard, HelpCircle, LogOut, ChevronRight, Crown, AlertTriangle, Megaphone } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 
@@ -13,6 +13,7 @@ type Profile = {
   avatar_url: string;
   location: string;
   interests: string[];
+  account_status: string | null;
 };
 
 const getAge = (birthday: string): number => {
@@ -40,7 +41,7 @@ export default function ProfileScreen() {
       if (!user) return;
       const { data } = await supabase
         .from('profiles')
-        .select('full_name, birthday, avatar_url, location, interests')
+        .select('full_name, birthday, avatar_url, location, interests, account_status')
         .eq('id', user.id)
         .single();
       if (data) setProfile(data);
@@ -59,11 +60,12 @@ export default function ProfileScreen() {
   const age = profile?.birthday ? getAge(profile.birthday) : null;
 
   const menuItems = [
-    { icon: Edit3, label: 'Edit Profile', color: Colors.primary, onPress: () => router.push('/onboarding') },
-    { icon: Shield, label: 'Privacy & Safety', color: Colors.tertiary, onPress: () => {} },
-    { icon: CreditCard, label: 'Subscription', color: Colors.secondary, onPress: () => router.push('/premium') },
-    { icon: Settings, label: 'Settings', color: Colors.onSurfaceVariant, onPress: () => {} },
-    { icon: HelpCircle, label: 'Help Center', color: Colors.onSurfaceVariant, onPress: () => {} },
+    { icon: Edit3,      label: 'Edit Profile',       color: Colors.primary,          onPress: () => router.push('/onboarding') },
+    { icon: Shield,     label: 'Privacy & Safety',   color: Colors.tertiary,         onPress: () => {} },
+    { icon: CreditCard, label: 'Subscription',       color: Colors.secondary,        onPress: () => router.push('/premium') },
+    { icon: Megaphone,  label: 'Advertise with Us',  color: '#f59e0b',               onPress: () => router.push('/advertise' as any) },
+    { icon: Settings,   label: 'Settings',           color: Colors.onSurfaceVariant, onPress: () => {} },
+    { icon: HelpCircle, label: 'Help Center',        color: Colors.onSurfaceVariant, onPress: () => {} },
   ];
 
   if (loading) {
@@ -77,6 +79,19 @@ export default function ProfileScreen() {
   return (
     <SafeAreaView style={styles.container}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+        {profile?.account_status === 'warned' && (
+          <View style={styles.warningBanner}>
+            <AlertTriangle size={20} color="#92400e" />
+            <View style={styles.warningText}>
+              <Text style={styles.warningTitle}>Account Warning</Text>
+              <Text style={styles.warningBody}>
+                Your account has received a warning due to reports from other users.
+                Further violations may result in a suspension. Please review our Community Guidelines.
+              </Text>
+            </View>
+          </View>
+        )}
+
         <View style={styles.header}>
           <Text style={styles.title}>Profile</Text>
           <TouchableOpacity style={styles.settingsBtn}>
@@ -152,6 +167,20 @@ export default function ProfileScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   scrollContent: { padding: Spacing.lg },
+  warningBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.md,
+    backgroundColor: '#fef3c7',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 20,
+    padding: Spacing.lg,
+    marginBottom: Spacing.lg,
+  },
+  warningText: { flex: 1, gap: 4 },
+  warningTitle: { ...Typography.title, fontSize: 15, color: '#92400e', fontWeight: '700' },
+  warningBody: { ...Typography.body, fontSize: 13, color: '#78350f', lineHeight: 19 },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',

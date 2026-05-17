@@ -1,7 +1,7 @@
 import { Tabs } from 'expo-router';
 import { Colors } from '../../constants/theme';
 import { Heart, MessageCircle, User, Compass } from 'lucide-react-native';
-import { View, StyleSheet, Platform } from 'react-native';
+import { Platform } from 'react-native';
 
 export default function TabLayout() {
   return (
